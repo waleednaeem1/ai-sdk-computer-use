@@ -7,6 +7,36 @@ import equal from "fast-deep-equal";
 import { Streamdown } from "streamdown";
 
 import { ABORTED, cn } from "@/lib/utils";
+
+type PartLike =
+  | { type: "text"; text: string }
+  | { type: "tool-invocation"; toolInvocation: Record<string, unknown> };
+
+/** SDK 3 Message has content + toolInvocations; normalize to a parts-like array for rendering */
+function messageParts(msg: Message): PartLike[] {
+  const m = msg as unknown as { parts?: PartLike[] };
+  if (Array.isArray(m.parts)) return m.parts;
+  const parts: Array<
+    | { type: "text"; text: string }
+    | { type: "tool-invocation"; toolInvocation: Record<string, unknown> }
+  > = [];
+  if (typeof msg.content === "string" && msg.content) {
+    parts.push({ type: "text", text: msg.content });
+  }
+  for (const inv of msg.toolInvocations ?? []) {
+    const ti = inv as unknown as Record<string, unknown>;
+    parts.push({
+      type: "tool-invocation",
+      toolInvocation: {
+        ...ti,
+        toolCallId: ti.toolCallId ?? "",
+        args: "args" in ti ? ti.args : {},
+        result: "result" in ti ? ti.result : undefined,
+      },
+    });
+  }
+  return parts;
+}
 import {
   Camera,
   CheckCircle,
@@ -55,7 +85,7 @@ const PurePreviewMessage = ({
           )} */}
 
           <div className="flex flex-col w-full">
-            {message.parts?.map((part, i) => {
+            {messageParts(message).map((part, i) => {
               switch (part.type) {
                 case "text":
                   return (
@@ -75,19 +105,36 @@ const PurePreviewMessage = ({
                       </div>
                     </motion.div>
                   );
-                case "tool-invocation":
-                  const { toolName, toolCallId, state, args } =
-                    part.toolInvocation;
+                case "tool-invocation": {
+                  const inv = part.toolInvocation as {
+                    toolName: string;
+                    toolCallId: string;
+                    state: string;
+                    args: Record<string, unknown>;
+                    result?: { type?: string; data?: string } | string;
+                  };
+                  const { toolName, toolCallId, state, args } = inv;
 
                   if (toolName === "computer") {
+                    const cargs = args as {
+                      action?: string;
+                      coordinate?: { x: number; y: number };
+                      start_coordinate?: { x: number; y: number };
+                      text?: string;
+                      duration?: number;
+                      scroll_amount?: number;
+                      scroll_direction?: string;
+                    };
                     const {
                       action,
                       coordinate,
+                      start_coordinate,
                       text,
                       duration,
                       scroll_amount,
                       scroll_direction,
-                    } = args;
+                    } = cargs;
+                    const coordStr = (c: { x: number; y: number }) => `(${c.x}, ${c.y})`;
                     let actionLabel = "";
                     let actionDetail = "";
                     let ActionIcon = null;
@@ -99,30 +146,22 @@ const PurePreviewMessage = ({
                         break;
                       case "left_click":
                         actionLabel = "Left clicking";
-                        actionDetail = coordinate
-                          ? `at (${coordinate[0]}, ${coordinate[1]})`
-                          : "";
+                        actionDetail = coordinate ? `at ${coordStr(coordinate)}` : "";
                         ActionIcon = MousePointer;
                         break;
                       case "right_click":
                         actionLabel = "Right clicking";
-                        actionDetail = coordinate
-                          ? `at (${coordinate[0]}, ${coordinate[1]})`
-                          : "";
+                        actionDetail = coordinate ? `at ${coordStr(coordinate)}` : "";
                         ActionIcon = MousePointerClick;
                         break;
                       case "double_click":
                         actionLabel = "Double clicking";
-                        actionDetail = coordinate
-                          ? `at (${coordinate[0]}, ${coordinate[1]})`
-                          : "";
+                        actionDetail = coordinate ? `at ${coordStr(coordinate)}` : "";
                         ActionIcon = MousePointerClick;
                         break;
                       case "mouse_move":
                         actionLabel = "Moving mouse";
-                        actionDetail = coordinate
-                          ? `to (${coordinate[0]}, ${coordinate[1]})`
-                          : "";
+                        actionDetail = coordinate ? `to ${coordStr(coordinate)}` : "";
                         ActionIcon = MousePointer;
                         break;
                       case "type":
@@ -148,8 +187,16 @@ const PurePreviewMessage = ({
                             : "";
                         ActionIcon = ScrollText;
                         break;
+                      case "left_click_drag":
+                        actionLabel = "Drag";
+                        actionDetail =
+                          start_coordinate && coordinate
+                            ? `from ${coordStr(start_coordinate)} to ${coordStr(coordinate)}`
+                            : "";
+                        ActionIcon = MousePointer;
+                        break;
                       default:
-                        actionLabel = action;
+                        actionLabel = action ?? "unknown";
                         ActionIcon = MousePointer;
                         break;
                     }
@@ -176,32 +223,42 @@ const PurePreviewMessage = ({
                             </div>
                           </div>
                           <div className="w-5 h-5 flex items-center justify-center">
-                            {state === "call" ? (
-                              isLatestMessage && status !== "ready" ? (
-                                <Loader2 className="animate-spin h-4 w-4 text-zinc-500" />
-                              ) : (
-                                <StopCircle className="h-4 w-4 text-red-500" />
-                              )
-                            ) : state === "result" ? (
-                              part.toolInvocation.result === ABORTED ? (
-                                <CircleSlash
-                                size={14}
-                                className="text-amber-600"
-                                />                              ) : (
-                                <CheckCircle
-                                  size={14}
-                                  className="text-green-600"
-                                />
-                              )
-                            ) : null}
+                            {(() => {
+                              const isDone =
+                                state === "result" ||
+                                (isLatestMessage && status === "ready");
+                              if (isDone) {
+                                return inv.result === ABORTED ? (
+                                  <CircleSlash
+                                    size={14}
+                                    className="text-amber-600"
+                                  />
+                                ) : (
+                                  <CheckCircle
+                                    size={14}
+                                    className="text-green-600"
+                                  />
+                                );
+                              }
+                              if (state === "call") {
+                                return isLatestMessage && status !== "ready" ? (
+                                  <Loader2 className="animate-spin h-4 w-4 text-zinc-500" />
+                                ) : (
+                                  <StopCircle className="h-4 w-4 text-red-500" />
+                                );
+                              }
+                              return null;
+                            })()}
                           </div>
                         </div>
-                        {state === "result" ? (
-                          part.toolInvocation.result.type === "image" && (
+                        {(state === "result" ||
+                          (isLatestMessage && status === "ready")) ? (
+                          typeof inv.result === "object" &&
+                          inv.result?.type === "image" && (
                             <div className="p-2">
                               {/* eslint-disable-next-line @next/next/no-img-element */}
                               <img
-                                src={`data:image/png;base64,${part.toolInvocation.result.data}`}
+                                src={`data:image/png;base64,${(inv.result as { data?: string }).data}`}
                                 alt="Generated Image"
                                 className="w-full aspect-[1024/768] rounded-sm"
                               />
@@ -214,7 +271,18 @@ const PurePreviewMessage = ({
                     );
                   }
                   if (toolName === "bash") {
-                    const { command } = args;
+                    const command = typeof args.command === "string" ? args.command : "";
+                    // Done when we have a result, or when stream finished (avoid indefinite spinner)
+                    const hasResult =
+                      state === "result" ||
+                      inv.result !== undefined ||
+                      (isLatestMessage && status === "ready");
+                    const resultText =
+                      typeof inv.result === "string"
+                        ? inv.result
+                        : inv.result != null && typeof inv.result === "object" && "text" in inv.result
+                          ? String((inv.result as { text?: string }).text ?? "")
+                          : "";
 
                     return (
                       <motion.div
@@ -226,24 +294,24 @@ const PurePreviewMessage = ({
                         <div className="flex items-center justify-center w-8 h-8 bg-zinc-50 dark:bg-zinc-800 rounded-full">
                           <ScrollText className="w-4 h-4" />
                         </div>
-                        <div className="flex-1">
+                        <div className="flex-1 min-w-0">
                           <div className="font-medium flex items-baseline gap-2">
-                            Running command
-                            <span className="text-xs text-zinc-500 dark:text-zinc-400 font-normal">
-                              {command.slice(0, 40)}...
+                            {hasResult ? "Command completed" : "Running command"}
+                            <span className="text-xs text-zinc-500 dark:text-zinc-400 font-normal truncate">
+                              {hasResult && resultText
+                                ? resultText.slice(0, 60) + (resultText.length > 60 ? "…" : "")
+                                : `${String(command).slice(0, 40)}...`}
                             </span>
                           </div>
                         </div>
-                        <div className="w-5 h-5 flex items-center justify-center">
-                          {state === "call" ? (
-                            isLatestMessage && status !== "ready" ? (
-                              <Loader2 className="animate-spin h-4 w-4 text-zinc-500" />
-                            ) : (
-                              <StopCircle className="h-4 w-4 text-red-500" />
-                            )
-                          ) : state === "result" ? (
+                        <div className="w-5 h-5 flex items-center justify-center shrink-0">
+                          {hasResult ? (
                             <CheckCircle size={14} className="text-green-600" />
-                          ) : null}
+                          ) : isLatestMessage && status !== "ready" ? (
+                            <Loader2 className="animate-spin h-4 w-4 text-zinc-500" />
+                          ) : (
+                            <StopCircle className="h-4 w-4 text-red-500" />
+                          )}
                         </div>
                       </motion.div>
                     );
@@ -256,6 +324,7 @@ const PurePreviewMessage = ({
                       <pre>{JSON.stringify(args, null, 2)}</pre>
                     </div>
                   );
+                }
 
                 default:
                   return null;
@@ -275,7 +344,8 @@ export const PreviewMessage = memo(
     if (prevProps.message.annotations !== nextProps.message.annotations)
       return false;
     // if (prevProps.message.content !== nextProps.message.content) return false;
-    if (!equal(prevProps.message.parts, nextProps.message.parts)) return false;
+    if (!equal(messageParts(prevProps.message), messageParts(nextProps.message)))
+      return false;
 
     return true;
   },

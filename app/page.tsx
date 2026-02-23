@@ -1,310 +1,194 @@
 "use client";
 
-import { PreviewMessage } from "@/components/message";
+import { useCallback, useEffect, useState } from "react";
 import { getDesktopURL } from "@/lib/e2b/utils";
-import { useScrollToBottom } from "@/lib/use-scroll-to-bottom";
 import { useChat } from "@ai-sdk/react";
-import { useEffect, useState } from "react";
-import { Input } from "@/components/input";
-import { Button } from "@/components/ui/button";
 import { toast } from "sonner";
-import { DeployButton, ProjectInfo } from "@/components/project-info";
+import { DeployButton } from "@/components/project-info";
 import { AISDKLogo } from "@/components/icons";
-import { PromptSuggestions } from "@/components/prompt-suggestions";
 import {
   ResizableHandle,
   ResizablePanel,
   ResizablePanelGroup,
 } from "@/components/ui/resizable";
+import { LeftPanel } from "@/components/dashboard/left-panel";
+import { RightPanel } from "@/components/dashboard/right-panel";
+import { useSessions } from "@/hooks/use-sessions";
+import { useEventStore } from "@/hooks/use-event-store";
+import { useSyncEvents } from "@/hooks/use-sync-events";
 import { ABORTED } from "@/lib/utils";
 
-export default function Chat() {
-  // Create separate refs for mobile and desktop to ensure both scroll properly
-  const [desktopContainerRef, desktopEndRef] = useScrollToBottom();
-  const [mobileContainerRef, mobileEndRef] = useScrollToBottom();
-
-  const [isInitializing, setIsInitializing] = useState(true);
+export default function Dashboard() {
   const [streamUrl, setStreamUrl] = useState<string | null>(null);
   const [sandboxId, setSandboxId] = useState<string | null>(null);
+  const [isInitializing, setIsInitializing] = useState(true);
+  const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
+
+  const {
+    sessions,
+    currentId: currentSessionId,
+    create: createSession,
+    switchTo: switchSession,
+    remove: deleteSession,
+  } = useSessions();
 
   const {
     messages,
     input,
     handleInputChange,
     handleSubmit,
-    status,
+    isLoading,
+    error,
     stop: stopGeneration,
     append,
     setMessages,
   } = useChat({
     api: "/api/chat",
-    id: sandboxId ?? undefined,
-    body: {
-      sandboxId,
-    },
-    maxSteps: 30,
-    onError: (error) => {
-      console.error(error);
-      toast.error("There was an error", {
-        description: "Please try again later.",
-        richColors: true,
-        position: "top-center",
-      });
-    },
+    id: currentSessionId ?? undefined,
+    body: { sandboxId },
+    maxToolRoundtrips: 30,
+    // Don't toast on every stream error; show error state in UI so user can retry
   });
 
-  const stop = () => {
-    stopGeneration();
+  const status: "error" | "submitted" | "streaming" | "ready" = error
+    ? "error"
+    : isLoading
+      ? "streaming"
+      : "ready";
 
-    const lastMessage = messages.at(-1);
-    const lastMessageLastPart = lastMessage?.parts.at(-1);
+  useSyncEvents(messages);
+
+  const { events } = useEventStore();
+  const selectedEvent =
+    selectedEventId != null
+      ? events.find((e) => e.id === selectedEventId) ?? null
+      : null;
+
+  const stop = useCallback(() => {
+    stopGeneration();
+    const last = messages.at(-1);
+    const invocations = last?.toolInvocations ?? [];
+    const lastInv = invocations.at(-1);
     if (
-      lastMessage?.role === "assistant" &&
-      lastMessageLastPart?.type === "tool-invocation"
+      last?.role === "assistant" &&
+      lastInv &&
+      "state" in lastInv &&
+      lastInv.state !== "result"
     ) {
       setMessages((prev) => [
         ...prev.slice(0, -1),
         {
-          ...lastMessage,
-          parts: [
-            ...lastMessage.parts.slice(0, -1),
-            {
-              ...lastMessageLastPart,
-              toolInvocation: {
-                ...lastMessageLastPart.toolInvocation,
-                state: "result",
-                result: ABORTED,
-              },
-            },
+          ...last,
+          toolInvocations: [
+            ...invocations.slice(0, -1),
+            { ...lastInv, state: "result" as const, result: ABORTED },
           ],
         },
       ]);
     }
-  };
+  }, [messages, setMessages, stopGeneration]);
 
-  const isLoading = status !== "ready";
-
-  const refreshDesktop = async () => {
+  const refreshDesktop = useCallback(async () => {
     try {
       setIsInitializing(true);
-      const { streamUrl, id } = await getDesktopURL(sandboxId || undefined);
-      // console.log("Refreshed desktop connection with ID:", id);
-      setStreamUrl(streamUrl);
+      const { streamUrl: url, id } = await getDesktopURL(sandboxId ?? undefined);
+      setStreamUrl(url);
       setSandboxId(id);
-    } catch (err) {
-      console.error("Failed to refresh desktop:", err);
+    } catch {
+      toast.error("Failed to start desktop");
     } finally {
       setIsInitializing(false);
-    }
-  };
-
-  // Kill desktop on page close
-  useEffect(() => {
-    if (!sandboxId) return;
-
-    // Function to kill the desktop - just one method to reduce duplicates
-    const killDesktop = () => {
-      if (!sandboxId) return;
-
-      // Use sendBeacon which is best supported across browsers
-      navigator.sendBeacon(
-        `/api/kill-desktop?sandboxId=${encodeURIComponent(sandboxId)}`,
-      );
-    };
-
-    // Detect iOS / Safari
-    const isIOS =
-      /iPad|iPhone|iPod/.test(navigator.userAgent) ||
-      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-    const isSafari = /^((?!chrome|android).)*safari/i.test(navigator.userAgent);
-
-    // Choose exactly ONE event handler based on the browser
-    if (isIOS || isSafari) {
-      // For Safari on iOS, use pagehide which is most reliable
-      window.addEventListener("pagehide", killDesktop);
-
-      return () => {
-        window.removeEventListener("pagehide", killDesktop);
-        // Also kill desktop when component unmounts
-        killDesktop();
-      };
-    } else {
-      // For all other browsers, use beforeunload
-      window.addEventListener("beforeunload", killDesktop);
-
-      return () => {
-        window.removeEventListener("beforeunload", killDesktop);
-        // Also kill desktop when component unmounts
-        killDesktop();
-      };
     }
   }, [sandboxId]);
 
   useEffect(() => {
-    // Initialize desktop and get stream URL when the component mounts
-    const init = async () => {
+    if (!sandboxId) return;
+    const kill = () => {
+      navigator.sendBeacon(
+        `/api/kill-desktop?sandboxId=${encodeURIComponent(sandboxId)}`
+      );
+    };
+    const isIOS =
+      /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    const isSafari = /^((?!chrome|android).)*safari/i.test(navigator.userAgent);
+    const ev = isIOS || isSafari ? "pagehide" : "beforeunload";
+    window.addEventListener(ev, kill);
+    return () => {
+      window.removeEventListener(ev, kill);
+      kill();
+    };
+  }, [sandboxId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
       try {
         setIsInitializing(true);
-
-        // Use the provided ID or create a new one
-        const { streamUrl, id } = await getDesktopURL(sandboxId ?? undefined);
-
-        setStreamUrl(streamUrl);
-        setSandboxId(id);
-      } catch (err) {
-        console.error("Failed to initialize desktop:", err);
-        toast.error("Failed to initialize desktop");
+        const { streamUrl: url, id } = await getDesktopURL(undefined);
+        if (!cancelled) {
+          setStreamUrl(url);
+          setSandboxId(id);
+        }
+      } catch {
+        if (!cancelled) toast.error("Failed to initialize desktop");
       } finally {
-        setIsInitializing(false);
+        if (!cancelled) setIsInitializing(false);
       }
+    })();
+    return () => {
+      cancelled = true;
     };
-
-    init();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const vncProps = {
+    streamUrl,
+    sandboxId,
+    isInitializing,
+    onRefreshDesktop: refreshDesktop,
+  };
+
+  const leftPanelProps = {
+    messages,
+    status,
+    input,
+    onInputChange: handleInputChange,
+    onSubmit: handleSubmit,
+    onStop: stop,
+    append,
+    isInitializing,
+    sessions,
+    currentSessionId,
+    onSwitchSession: switchSession,
+    onCreateSession: createSession,
+    onDeleteSession: deleteSession,
+    selectedEventId,
+    onSelectEvent: setSelectedEventId,
+  };
+
   return (
-    <div className="flex h-dvh relative">
-      {/* Mobile/tablet banner */}
-      <div className="flex items-center justify-center fixed left-1/2 -translate-x-1/2 top-5 shadow-md text-xs mx-auto rounded-lg h-8 w-fit bg-blue-600 text-white px-3 py-2 text-left z-50 xl:hidden">
-        <span>Headless mode</span>
+    <div className="flex h-dvh flex-col bg-background">
+      <header className="shrink-0 flex items-center justify-between py-3 px-4 border-b border-border">
+        <AISDKLogo />
+        <DeployButton />
+      </header>
+      <div className="xl:hidden flex items-center justify-center py-2 text-xs bg-muted/50 text-muted-foreground">
+        Headless mode
       </div>
-
-      {/* Resizable Panels */}
-      <div className="w-full hidden xl:block">
-        <ResizablePanelGroup direction="horizontal" className="h-full">
-          {/* Desktop Stream Panel */}
-          <ResizablePanel
-            defaultSize={70}
-            minSize={40}
-            className="bg-black relative items-center justify-center"
-          >
-            {streamUrl ? (
-              <>
-                <iframe
-                  src={streamUrl}
-                  className="w-full h-full"
-                  style={{
-                    transformOrigin: "center",
-                    width: "100%",
-                    height: "100%",
-                  }}
-                  allow="autoplay"
-                />
-                <Button
-                  onClick={refreshDesktop}
-                  className="absolute top-2 right-2 bg-black/50 hover:bg-black/70 text-white px-3 py-1 rounded text-sm z-10"
-                  disabled={isInitializing}
-                >
-                  {isInitializing ? "Creating desktop..." : "New desktop"}
-                </Button>
-              </>
-            ) : (
-              <div className="flex items-center justify-center h-full text-white">
-                {isInitializing
-                  ? "Initializing desktop..."
-                  : "Loading stream..."}
-              </div>
-            )}
-          </ResizablePanel>
-
-          <ResizableHandle withHandle />
-
-          {/* Chat Interface Panel */}
-          <ResizablePanel
-            defaultSize={30}
-            minSize={25}
-            className="flex flex-col border-l border-zinc-200"
-          >
-            <div className="bg-white py-4 px-4 flex justify-between items-center">
-              <AISDKLogo />
-              <DeployButton />
-            </div>
-
-            <div
-              className="flex-1 space-y-6 py-4 overflow-y-auto px-4"
-              ref={desktopContainerRef}
-            >
-              {messages.length === 0 ? <ProjectInfo /> : null}
-              {messages.map((message, i) => (
-                <PreviewMessage
-                  message={message}
-                  key={message.id}
-                  isLoading={isLoading}
-                  status={status}
-                  isLatestMessage={i === messages.length - 1}
-                />
-              ))}
-              <div ref={desktopEndRef} className="pb-2" />
-            </div>
-
-            {messages.length === 0 && (
-              <PromptSuggestions
-                disabled={isInitializing}
-                submitPrompt={(prompt: string) =>
-                  append({ role: "user", content: prompt })
-                }
-              />
-            )}
-            <div className="bg-white">
-              <form onSubmit={handleSubmit} className="p-4">
-                <Input
-                  handleInputChange={handleInputChange}
-                  input={input}
-                  isInitializing={isInitializing}
-                  isLoading={isLoading}
-                  status={status}
-                  stop={stop}
-                />
-              </form>
-            </div>
-          </ResizablePanel>
-        </ResizablePanelGroup>
-      </div>
-
-      {/* Mobile View (Chat Only) */}
-      <div className="w-full xl:hidden flex flex-col">
-        <div className="bg-white py-4 px-4 flex justify-between items-center">
-          <AISDKLogo />
-          <DeployButton />
+      <div className="flex-1 min-h-0 flex">
+        <div className="xl:hidden flex-1 min-h-0 flex flex-col">
+          <LeftPanel {...leftPanelProps} showSessionSidebar={false} />
         </div>
-
-        <div
-          className="flex-1 space-y-6 py-4 overflow-y-auto px-4"
-          ref={mobileContainerRef}
-        >
-          {messages.length === 0 ? <ProjectInfo /> : null}
-          {messages.map((message, i) => (
-            <PreviewMessage
-              message={message}
-              key={message.id}
-              isLoading={isLoading}
-              status={status}
-              isLatestMessage={i === messages.length - 1}
-            />
-          ))}
-          <div ref={mobileEndRef} className="pb-2" />
-        </div>
-
-        {messages.length === 0 && (
-          <PromptSuggestions
-            disabled={isInitializing}
-            submitPrompt={(prompt: string) =>
-              append({ role: "user", content: prompt })
-            }
-          />
-        )}
-        <div className="bg-white">
-          <form onSubmit={handleSubmit} className="p-4">
-            <Input
-              handleInputChange={handleInputChange}
-              input={input}
-              isInitializing={isInitializing}
-              isLoading={isLoading}
-              status={status}
-              stop={stop}
-            />
-          </form>
+        <div className="hidden xl:flex flex-1 min-h-0 w-full">
+          <ResizablePanelGroup direction="horizontal" className="h-full w-full">
+            <ResizablePanel defaultSize={40} minSize={28} className="min-w-0 flex flex-col">
+              <LeftPanel {...leftPanelProps} showSessionSidebar={true} />
+            </ResizablePanel>
+            <ResizableHandle withHandle />
+            <ResizablePanel defaultSize={60} minSize={35} className="min-w-0 bg-black">
+              <RightPanel {...vncProps} selectedEvent={selectedEvent} />
+            </ResizablePanel>
+          </ResizablePanelGroup>
         </div>
       </div>
     </div>

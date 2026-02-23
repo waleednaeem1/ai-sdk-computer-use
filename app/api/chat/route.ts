@@ -1,18 +1,43 @@
-import { anthropic } from "@ai-sdk/anthropic";
-import { streamText, UIMessage } from "ai";
+import { createOpenAI } from "@ai-sdk/openai";
+import { streamText, type Message } from "ai";
 import { killDesktop } from "@/lib/e2b/utils";
 import { bashTool, computerTool } from "@/lib/e2b/tool";
 import { prunedMessages } from "@/lib/utils";
 
-// Allow streaming responses up to 30 seconds
 export const maxDuration = 300;
 
+const DEFAULT_MODEL = "gpt-4o-mini";
+
 export async function POST(req: Request) {
-  const { messages, sandboxId }: { messages: UIMessage[]; sandboxId: string } =
-    await req.json();
+  const apiKey = process.env.OPENAI_API_KEY;
+  if (!apiKey?.trim()) {
+    return new Response(
+      JSON.stringify({
+        error:
+          "OPENAI_API_KEY is missing or empty. Add it to your .env file. Get a key at https://platform.openai.com/api-keys.",
+      }),
+      { status: 500, headers: { "Content-Type": "application/json" } }
+    );
+  }
+
+  let body: { messages?: Message[]; sandboxId?: string } = {};
   try {
-    const result = streamText({
-      model: anthropic("claude-3-7-sonnet-20250219"), // Using Sonnet for computer use
+    body = await req.json();
+  } catch (error) {
+    console.error("[chat] Invalid JSON body:", error);
+    return new Response(
+      JSON.stringify({ error: "Invalid request body" }),
+      { status: 400, headers: { "Content-Type": "application/json" } }
+    );
+  }
+
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  const sandboxId = typeof body.sandboxId === "string" ? body.sandboxId : "";
+
+  try {
+    const openaiProvider = createOpenAI({ apiKey });
+    const result = await streamText({
+      model: openaiProvider(DEFAULT_MODEL) as Parameters<typeof streamText>[0]["model"],
       system:
         "You are a helpful assistant with access to a computer. " +
         "Use the computer tool to help the user with their requests. " +
@@ -21,27 +46,20 @@ export async function POST(req: Request) {
         "If the browser opens with a setup wizard, YOU MUST IGNORE IT and move straight to the next step (e.g. input the url in the search bar).",
       messages: prunedMessages(messages),
       tools: { computer: computerTool(sandboxId), bash: bashTool(sandboxId) },
-      providerOptions: {
-        anthropic: { cacheControl: { type: "ephemeral" } },
-      },
     });
 
-    // Create response stream
-    const response = result.toDataStreamResponse({
-      // @ts-expect-error eheljfe
-      getErrorMessage(error) {
+    return result.toDataStreamResponse({
+      getErrorMessage(error: unknown) {
         console.error(error);
-        return error;
+        return error instanceof Error ? error.message : String(error);
       },
     });
-
-    return response;
   } catch (error) {
     console.error("Chat API error:", error);
-    await killDesktop(sandboxId); // Force cleanup on error
-    return new Response(JSON.stringify({ error: "Internal Server Error" }), {
-      status: 500,
-      headers: { "Content-Type": "application/json" },
-    });
+    if (sandboxId) await killDesktop(sandboxId).catch(() => {});
+    return new Response(
+      JSON.stringify({ error: "Internal Server Error" }),
+      { status: 500, headers: { "Content-Type": "application/json" } }
+    );
   }
 }
